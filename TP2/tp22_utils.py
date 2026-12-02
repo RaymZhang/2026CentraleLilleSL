@@ -1,0 +1,705 @@
+"""
+Helper functions for TP2.2 (Fitted Q Iteration and DQN on MountainCar, bonus on MinAtar).
+
+You do not need to modify this file. Each function is explained in the notebook
+before it is used; `help(function)` prints its documentation.
+"""
+
+import time
+
+import gymnasium as gym
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.nn as nn
+from IPython.display import HTML, display
+from matplotlib import animation
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+ACTION_NAMES = ["push left", "no push", "push right"]
+
+
+# --------------------------------------------------------------------------------------
+# General
+# --------------------------------------------------------------------------------------
+def set_plot_style():
+    """Reset matplotlib to its defaults (ignoring any personal matplotlibrc, e.g. LaTeX
+    rendering or huge fonts) and apply a clean, readable style for the TP's figures."""
+    plt.rcdefaults()
+    plt.rcParams.update({
+        "text.usetex": False,
+        "figure.dpi": 100,
+        "savefig.dpi": 150,
+        "figure.figsize": (8, 4.5),
+        "figure.constrained_layout.use": True,
+        "font.size": 10,
+        "axes.titlesize": 11,
+        "axes.labelsize": 10,
+        "legend.fontsize": 9,
+        "xtick.labelsize": 9,
+        "ytick.labelsize": 9,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "lines.linewidth": 1.5,
+        "animation.embed_limit": 50,
+    })
+
+
+def make_env(render_mode=None):
+    """A MountainCar-v0 environment (episodes are truncated after 200 steps)."""
+    return gym.make("MountainCar-v0", render_mode=render_mode)
+
+
+def linear_schedule(start, end, duration, t):
+    """Value at time t of a schedule going linearly from `start` (t = 0) to `end`
+    (t = duration), then staying at `end`."""
+    return end + (start - end) * max(0.0, 1.0 - t / duration)
+
+
+# --------------------------------------------------------------------------------------
+# Policies and evaluation
+# --------------------------------------------------------------------------------------
+def torch_q_function(q_net):
+    """Turn a torch Q-network into a function: array of observations (n, d) -> array (n, n_actions)."""
+
+    def q_fn(obs):
+        with torch.no_grad():
+            x = torch.as_tensor(np.asarray(obs), dtype=torch.float32, device=DEVICE)
+            return q_net(x).cpu().numpy()
+
+    return q_fn
+
+
+def greedy_policy(q_fn):
+    """Greedy policy obs -> argmax_a Q(obs, a), for q_fn: array (n, d) -> array (n, n_actions)."""
+    return lambda obs: int(np.argmax(q_fn(np.asarray(obs)[None])[0]))
+
+
+def evaluate_policy(policy, n_episodes=10, seed=1000, env=None):
+    """Play `n_episodes` episodes of MountainCar-v0 (original reward) with `policy`
+    (a function obs -> action).
+
+    Returns a dict with the mean return, the success rate (flag reached before the
+    time limit) and the list of returns. The original reward is -1 per step, so the
+    return is minus the number of steps (-200 = failure)."""
+    env = env or make_env()
+    returns, successes = [], []
+    for i in range(n_episodes):
+        obs, _ = env.reset(seed=seed + i)
+        done, ret, terminated = False, 0.0, False
+        while not done:
+            obs, reward, terminated, truncated, _ = env.step(policy(obs))
+            ret += reward
+            done = terminated or truncated
+        returns.append(ret)
+        successes.append(terminated)
+    return {"mean_return": float(np.mean(returns)), "success_rate": float(np.mean(successes)), "returns": returns}
+
+
+# --------------------------------------------------------------------------------------
+# Visualisation
+# --------------------------------------------------------------------------------------
+def plot_value_function(q_fn, title="", n_grid=100, env=None):
+    """Plot V(s) = max_a Q(s, a) and the greedy action on a grid of (position, velocity).
+
+    `q_fn` maps an array of observations (n, 2) to an array of Q-values (n, 3)."""
+    env = env or make_env()
+    low, high = env.observation_space.low, env.observation_space.high
+    pos = np.linspace(low[0], high[0], n_grid)
+    vel = np.linspace(low[1], high[1], n_grid)
+    P, Vv = np.meshgrid(pos, vel)
+    q = q_fn(np.stack([P.ravel(), Vv.ravel()], axis=1)).reshape(n_grid, n_grid, -1)
+    extent = [low[0], high[0], low[1], high[1]]
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.8))
+    im = axes[0].imshow(q.max(-1), origin="lower", extent=extent, aspect="auto", cmap="viridis")
+    fig.colorbar(im, ax=axes[0])
+    axes[0].set_title(r"$V(s) = \max_a Q(s, a)$")
+    cmap = plt.matplotlib.colors.ListedColormap(["#4c9be8", "#dddddd", "#f2b134"])
+    axes[1].imshow(q.argmax(-1), origin="lower", extent=extent, aspect="auto", cmap=cmap, vmin=0, vmax=2)
+    handles = [plt.matplotlib.patches.Patch(color=cmap(i), label=ACTION_NAMES[i]) for i in range(3)]
+    axes[1].legend(handles=handles, loc="upper left", fontsize=8)
+    axes[1].set_title("greedy action")
+    for ax in axes:
+        ax.axvline(0.5, color="r", ls="--", lw=1)
+        ax.set_xlabel("position")
+        ax.set_ylabel("velocity")
+    fig.suptitle(title)
+    plt.show()
+
+
+def run_episode(policy, seed=0, env=None, render=False):
+    """Play one episode with `policy`; returns (observations, actions, rewards, frames)."""
+    env = env or make_env(render_mode="rgb_array" if render else None)
+    obs, _ = env.reset(seed=seed)
+    observations, actions, rewards, frames = [obs], [], [], []
+    if render:
+        frames.append(env.render())
+    done = False
+    while not done:
+        a = policy(obs)
+        obs, r, terminated, truncated, _ = env.step(a)
+        observations.append(obs)
+        actions.append(a)
+        rewards.append(r)
+        if render:
+            frames.append(env.render())
+        done = terminated or truncated
+    return np.array(observations), np.array(actions), np.array(rewards), frames
+
+
+def show_episode(policy, seed=0, animate=True, every=3, env=None):
+    """Play one episode of MountainCar with `policy` (obs -> action) and show
+    the position, velocity and actions over time, plus an animation of the car
+    (one frame every `every` steps)."""
+    render_env = env or make_env(render_mode="rgb_array" if animate else None)
+    obs, actions, rewards, frames = run_episode(policy, seed, render_env, render=animate)
+    n = len(actions)
+    success = obs[-1, 0] >= 0.5
+    fig, axes = plt.subplots(1, 3, figsize=(12, 3))
+    axes[0].plot(obs[:, 0])
+    axes[0].axhline(0.5, color="r", ls="--", lw=1, label="flag")
+    axes[0].set_title("position")
+    axes[0].legend()
+    axes[1].plot(obs[:, 1])
+    axes[1].set_title("velocity")
+    axes[2].plot(actions, ".", ms=3)
+    axes[2].set_yticks([0, 1, 2], ["left", "none", "right"])
+    axes[2].set_title("action")
+    for ax in axes:
+        ax.set_xlabel("step")
+    fig.suptitle(f"{n} steps, " + ("flag reached" if success else "flag NOT reached"))
+    plt.show()
+    if animate:
+        display(animate_frames(frames[::every]))
+
+
+def animate_frames(frames, interval=60):
+    """HTML animation (with play controls) of a list of RGB frames."""
+    fig, ax = plt.subplots(figsize=(4, 2.7))
+    ax.axis("off")
+    im = ax.imshow(frames[0])
+    anim = animation.FuncAnimation(fig, lambda i: [im.set_data(frames[i])], frames=len(frames), interval=interval)
+    plt.close(fig)
+    return HTML(anim.to_jshtml())
+
+
+def plot_learning_curves(loggers, title="", window=10):
+    """Compare training runs. `loggers` is a dict {name: TrainingLogger}.
+
+    Left: return of the evaluation episodes (greedy policy, ORIGINAL reward) vs environment steps.
+    Middle: success rate of the evaluation episodes.
+    Right: length of the training episodes (moving average; 200 = time limit reached)."""
+    fig, axes = plt.subplots(1, 3, figsize=(13, 3.5))
+    for name, log in loggers.items():
+        steps = [e["step"] for e in log.evaluations]
+        line, = axes[0].plot(steps, [e["mean_return"] for e in log.evaluations], label=name)
+        axes[1].plot(steps, [e["success_rate"] for e in log.evaluations], color=line.get_color())
+        ends = np.cumsum(log.episode_lengths)
+        if len(ends) >= window:
+            ma = np.convolve(log.episode_lengths, np.ones(window) / window, mode="valid")
+            axes[2].plot(ends[window - 1:], ma, color=line.get_color())
+    axes[0].set_title("evaluation return (original reward)")
+    axes[1].set_title("evaluation success rate")
+    axes[2].set_title("training episode length")
+    axes[0].legend()
+    for ax in axes:
+        ax.set_xlabel("environment steps")
+    fig.suptitle(title)
+    plt.show()
+
+
+# --------------------------------------------------------------------------------------
+# Fitted Q Iteration
+# --------------------------------------------------------------------------------------
+def collect_random_transitions(n_transitions=50_000, episode_length=20, seed=0, env=None):
+    """Dataset of transitions (s, a, r, s', terminated) for Fitted Q Iteration.
+
+    To cover the whole state space, each short episode starts from a state drawn
+    uniformly in [-1.2, 0.5] x [-0.07, 0.07] (we "hack" the simulator by setting
+    env.unwrapped.state), then plays `episode_length` uniformly random actions.
+    The rewards are those of `env` (so a reward wrapper is taken into account).
+
+    Returns a dict of arrays: obs (n, 2), actions (n,), rewards (n,), next_obs (n, 2), terminated (n,)."""
+    env = env or make_env()
+    rng = np.random.default_rng(seed)
+    env.reset(seed=seed)
+    env.action_space.seed(seed)
+    data = {k: [] for k in ["obs", "actions", "rewards", "next_obs", "terminated"]}
+    while len(data["obs"]) < n_transitions:
+        env.reset()
+        state = np.array([rng.uniform(-1.2, 0.5), rng.uniform(-0.07, 0.07)])
+        env.unwrapped.state = state.copy()
+        obs = state.astype(np.float32)
+        for _ in range(episode_length):
+            a = env.action_space.sample()
+            next_obs, r, terminated, truncated, _ = env.step(a)
+            for k, v in zip(data, [obs, a, r, next_obs, terminated]):
+                data[k].append(v)
+            obs = next_obs
+            if terminated or truncated:
+                break
+    return {k: np.array(v[:n_transitions]) for k, v in data.items()}
+
+
+def plot_fqi_history(histories, title=""):
+    """Compare runs of Fitted Q Iteration. `histories` is a dict {name: list of dicts with keys
+    "iteration", "mean_return", "success_rate"} (as returned by fitted_q_iteration)."""
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.5))
+    for name, hist in histories.items():
+        it = [h["iteration"] for h in hist]
+        axes[0].plot(it, [h["mean_return"] for h in hist], "o-", ms=3, label=name)
+        axes[1].plot(it, [h["success_rate"] for h in hist], "o-", ms=3)
+    axes[0].set_title("evaluation return (original reward)")
+    axes[1].set_title("evaluation success rate")
+    axes[0].legend()
+    for ax in axes:
+        ax.set_xlabel("FQI iteration")
+    fig.suptitle(title)
+    plt.show()
+
+
+# --------------------------------------------------------------------------------------
+# DQN
+# --------------------------------------------------------------------------------------
+class ReplayBuffer:
+    """Circular buffer storing the last `capacity` transitions.
+
+    push(obs, action, reward, next_obs, terminated) adds a transition;
+    sample(batch_size) returns a dict of torch tensors (on DEVICE) for a uniformly
+    random minibatch:
+        "obs" (B, *obs_shape) float, "actions" (B,) long, "rewards" (B,) float,
+        "next_obs" (B, *obs_shape) float, "terminated" (B,) float (1.0 if s' is terminal)."""
+
+    def __init__(self, capacity, obs_shape, seed=0):
+        self.capacity = capacity
+        self.obs = np.zeros((capacity, *obs_shape), dtype=np.float32)
+        self.next_obs = np.zeros((capacity, *obs_shape), dtype=np.float32)
+        self.actions = np.zeros(capacity, dtype=np.int64)
+        self.rewards = np.zeros(capacity, dtype=np.float32)
+        self.terminated = np.zeros(capacity, dtype=np.float32)
+        self.position, self.size = 0, 0
+        self.rng = np.random.default_rng(seed)
+
+    def push(self, obs, action, reward, next_obs, terminated):
+        i = self.position
+        self.obs[i], self.actions[i], self.rewards[i] = obs, action, reward
+        self.next_obs[i], self.terminated[i] = next_obs, terminated
+        self.position = (self.position + 1) % self.capacity
+        self.size = min(self.size + 1, self.capacity)
+
+    def sample(self, batch_size):
+        idx = self.rng.integers(0, self.size, size=batch_size)
+        return self._batch(idx)
+
+    def _batch(self, idx):
+        t = lambda x: torch.as_tensor(x[idx], device=DEVICE)
+        return {"obs": t(self.obs), "actions": t(self.actions), "rewards": t(self.rewards),
+                "next_obs": t(self.next_obs), "terminated": t(self.terminated)}
+
+    def __len__(self):
+        return self.size
+
+
+class QNetwork(nn.Module):
+    """MLP Q-network: observation (B, d) -> Q-values (B, n_actions).
+
+    The observations are first rescaled to [-1, 1] with the bounds of the observation
+    space (the raw velocity of MountainCar is ~100 times smaller than the position,
+    which makes the training much harder without this rescaling)."""
+
+    def __init__(self, observation_space, n_actions, hidden=64):
+        super().__init__()
+        low = torch.as_tensor(observation_space.low, dtype=torch.float32)
+        high = torch.as_tensor(observation_space.high, dtype=torch.float32)
+        self.register_buffer("center", (high + low) / 2)
+        self.register_buffer("scale", (high - low) / 2)
+        d = observation_space.shape[0]
+        self.net = nn.Sequential(
+            nn.Linear(d, hidden), nn.ReLU(),
+            nn.Linear(hidden, hidden), nn.ReLU(),
+            nn.Linear(hidden, n_actions),
+        )
+
+    def forward(self, x):
+        return self.net((x - self.center) / self.scale)
+
+
+class TrainingLogger:
+    """Records what happens during a training run.
+
+    - episode_end(length, success, ret=None): called at the end of each training episode
+      (ret = return of the episode, by default -length, the original MountainCar return);
+    - evaluate(step, q_net): evaluates the greedy policy of q_net on `n_eval_episodes`
+      episodes of the ORIGINAL MountainCar (whatever reward is used for training)
+      and prints a summary line.
+    Attributes: episode_lengths, episode_successes, evaluations (list of dicts)."""
+
+    def __init__(self, n_eval_episodes=5, eval_fn=None, verbose=True):
+        self.episode_lengths, self.episode_successes, self.evaluations = [], [], []
+        self.episode_returns = []
+        self.n_eval_episodes = n_eval_episodes
+        self.eval_fn = eval_fn or (lambda q_net, n: evaluate_policy(greedy_policy(torch_q_function(q_net)), n))
+        self.verbose = verbose
+        self.start = time.time()
+
+    def episode_end(self, length, success, ret=None):
+        self.episode_lengths.append(length)
+        self.episode_successes.append(bool(success))
+        self.episode_returns.append(-length if ret is None else ret)
+
+    def evaluate(self, step, q_net):
+        res = self.eval_fn(q_net, self.n_eval_episodes)
+        res = {"step": step, "mean_return": res["mean_return"], "success_rate": res["success_rate"]}
+        self.evaluations.append(res)
+        if self.verbose:
+            n = len(self.episode_successes)
+            print(f"step {step:7d} | {time.time() - self.start:5.0f} s | training episodes {n:4d} "
+                  f"(successes {sum(self.episode_successes):4d}) | eval return {res['mean_return']:7.1f}, "
+                  f"success {res['success_rate']:.0%}")
+        return res
+
+
+# --------------------------------------------------------------------------------------
+# Bonus: MinAtar
+# --------------------------------------------------------------------------------------
+def make_minatar_env(game="Breakout"):
+    """A MinAtar game (Breakout, SpaceInvaders, Asterix, Freeway, Seaquest) as a gymnasium env.
+
+    Observations are boolean arrays (10, 10, n_channels): one 10x10 image per kind of object
+    (paddle, ball, trail of the ball, bricks for Breakout). Uses the minimal action set."""
+    from minatar.gym import register_envs
+
+    env_id = f"MinAtar/{game}-v1"
+    if env_id not in gym.registry:
+        register_envs()
+    return gym.make(env_id)
+
+
+class MinAtarQNetwork(nn.Module):
+    """Small CNN for MinAtar (as in Young & Tian, 2019): conv 16 filters 3x3 -> 128 -> n_actions.
+
+    Input (B, 10, 10, C) (the raw observations), output (B, n_actions).
+    With dueling=True the head is split in a state value V(s) and advantages A(s, a):
+        Q(s, a) = V(s) + A(s, a) - mean_a' A(s, a')."""
+
+    def __init__(self, in_channels, n_actions, dueling=False):
+        super().__init__()
+        self.dueling = dueling
+        self.conv = nn.Sequential(nn.Conv2d(in_channels, 16, kernel_size=3, stride=1), nn.ReLU(), nn.Flatten())
+        n_flat = 16 * 8 * 8
+        if dueling:
+            self.value = nn.Sequential(nn.Linear(n_flat, 128), nn.ReLU(), nn.Linear(128, 1))
+            self.advantage = nn.Sequential(nn.Linear(n_flat, 128), nn.ReLU(), nn.Linear(128, n_actions))
+        else:
+            self.head = nn.Sequential(nn.Linear(n_flat, 128), nn.ReLU(), nn.Linear(128, n_actions))
+
+    def forward(self, x):
+        h = self.conv(x.float().permute(0, 3, 1, 2))
+        if self.dueling:
+            a = self.advantage(h)
+            return self.value(h) + a - a.mean(dim=1, keepdim=True)
+        return self.head(h)
+
+
+class SumTree:
+    """Binary tree whose leaves hold priorities and internal nodes the sums of their children:
+    sampling proportionally to the priorities and updating one priority cost O(log n)."""
+
+    def __init__(self, capacity):
+        self.capacity = 1
+        while self.capacity < capacity:
+            self.capacity *= 2
+        self.tree = np.zeros(2 * self.capacity)
+
+    def update(self, idx, priority):
+        i = np.asarray(idx) + self.capacity
+        self.tree[i] = priority
+        i //= 2
+        while np.any(i >= 1):
+            i = np.unique(i[i >= 1])
+            self.tree[i] = self.tree[2 * i] + self.tree[2 * i + 1]
+            i //= 2
+
+    def total(self):
+        return self.tree[1]
+
+    def find(self, values):
+        """Leaf indices such that the cumulative priority reaches `values` (vectorized)."""
+        i = np.ones(len(values), dtype=np.int64)
+        values = np.array(values, dtype=float)
+        while i[0] < self.capacity:
+            left = 2 * i
+            go_right = values > self.tree[left]
+            values -= np.where(go_right, self.tree[left], 0.0)
+            i = np.where(go_right, left + 1, left)
+        return i - self.capacity
+
+
+class ReplayBufferPlus(ReplayBuffer):
+    """Replay buffer with n-step returns and (optionally) prioritized replay.
+
+    - n-step: the stored transitions are (s_t, a_t, R_t, s_{t+k}, terminated) with
+      R_t = r_t + gamma r_{t+1} + ... + gamma^{k-1} r_{t+k-1}, where k = n_step, or less if the
+      episode ends before. The batch contains "discounts" = gamma^k, to use in the target
+      y = R + discounts * (1 - terminated) * max_a Q_target(s', a).
+    - prioritized (Schaul et al., 2016): transition i is sampled with probability
+      proportional to p_i^alpha, p_i = |TD error| + eps, and the batch contains importance
+      sampling "weights" (normalized by their max) to correct the bias; call
+      update_priorities(batch["indices"], td_errors) after each update.
+      Without prioritization, the weights are all 1.
+
+    Use push(obs, action, reward, next_obs, terminated, truncated) at every step."""
+
+    def __init__(self, capacity, obs_shape, gamma=0.99, n_step=1, prioritized=False,
+                 alpha=0.6, beta=0.4, seed=0, obs_dtype=np.float32):
+        super().__init__(capacity, obs_shape, seed)
+        self.obs = np.zeros((capacity, *obs_shape), dtype=obs_dtype)
+        self.next_obs = np.zeros((capacity, *obs_shape), dtype=obs_dtype)
+        self.discounts = np.zeros(capacity, dtype=np.float32)
+        self.gamma, self.n_step = gamma, n_step
+        self.prioritized, self.alpha, self.beta = prioritized, alpha, beta
+        self.tree = SumTree(capacity) if prioritized else None
+        self.max_priority = 1.0
+        self.pending = []  # last transitions of the current episode, not yet stored
+
+    def _store(self, obs, action, ret, next_obs, terminated, k):
+        i = self.position
+        super().push(obs, action, ret, next_obs, terminated)
+        self.discounts[i] = self.gamma ** k
+        if self.prioritized:
+            self.tree.update([i], self.max_priority ** self.alpha)
+
+    def push(self, obs, action, reward, next_obs, terminated, truncated=False):
+        self.pending.append((obs, action, reward))
+        if len(self.pending) == self.n_step or terminated or truncated:
+            # store the oldest pending transition (all of them if the episode ends)
+            while self.pending:
+                ret = sum(self.gamma ** j * r for j, (_, _, r) in enumerate(self.pending))
+                o, a, _ = self.pending[0]
+                self._store(o, a, ret, next_obs, terminated, len(self.pending))
+                self.pending.pop(0)
+                if not (terminated or truncated):
+                    break
+
+    def sample(self, batch_size):
+        if not self.prioritized:
+            idx = self.rng.integers(0, self.size, size=batch_size)
+            weights = np.ones(batch_size, dtype=np.float32)
+        else:
+            total = self.tree.total()
+            values = (np.arange(batch_size) + self.rng.random(batch_size)) * total / batch_size
+            idx = np.minimum(self.tree.find(values), self.size - 1)
+            probs = self.tree.tree[idx + self.tree.capacity] / total
+            weights = (self.size * probs) ** (-self.beta)
+            weights = (weights / weights.max()).astype(np.float32)
+        batch = self._batch(idx)
+        batch["discounts"] = torch.as_tensor(self.discounts[idx], device=DEVICE)
+        batch["weights"] = torch.as_tensor(weights, device=DEVICE)
+        batch["indices"] = idx
+        return batch
+
+    def update_priorities(self, indices, td_errors):
+        if self.prioritized:
+            p = np.abs(np.asarray(td_errors)) + 1e-3
+            self.max_priority = max(self.max_priority, float(p.max()))
+            self.tree.update(indices, p ** self.alpha)
+
+
+def evaluate_minatar(q_net, n_episodes=5, game="Breakout", epsilon=0.01, max_steps=10_000, seed=1000):
+    """Mean return of the (almost) greedy policy of q_net on a MinAtar game
+    (epsilon = 0.01 of random actions, as usual for Atari evaluations)."""
+    env = make_minatar_env(game)
+    rng = np.random.default_rng(seed)
+    q_fn = torch_q_function(q_net)
+    returns = []
+    for i in range(n_episodes):
+        obs, _ = env.reset(seed=seed + i)
+        ret, done, t = 0.0, False, 0
+        while not done and t < max_steps:
+            a = int(rng.integers(env.action_space.n)) if rng.random() < epsilon else int(np.argmax(q_fn(obs[None])[0]))
+            obs, r, terminated, truncated, _ = env.step(a)
+            ret += r
+            t += 1
+            done = terminated or truncated
+        returns.append(ret)
+    return {"mean_return": float(np.mean(returns)), "success_rate": float("nan"), "returns": returns}
+
+
+def train_dqn_plus(env, make_q_net, loss_fn, n_steps=300_000, gamma=0.99, lr=2.5e-4, batch_size=32,
+                   buffer_size=100_000, learning_starts=5_000, train_freq=1, target_update=1_000,
+                   eps_start=1.0, eps_end=0.01, eps_decay_steps=100_000, n_step=1, prioritized=False,
+                   eval_every=25_000, n_eval_episodes=20, game="Breakout", seed=0, checkpoint=None):
+    """DQN with options, for MinAtar (the same algorithm as the train_dqn you wrote in part B).
+
+    - make_q_net(): returns a new Q-network;
+    - loss_fn(q_net, target_net, batch) -> (loss, td_errors): the loss to minimize,
+      batch being a dict from ReplayBufferPlus.sample (with "discounts" and "weights");
+    - n_step, prioritized: options of the replay buffer (see ReplayBufferPlus).
+    If `checkpoint` is a file name, the Q-network and the logger are saved there at each evaluation.
+    Returns (q_net, logger)."""
+    import copy
+
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    q_net = make_q_net().to(DEVICE)
+    target_net = copy.deepcopy(q_net)
+    target_net.requires_grad_(False)
+    optimizer = torch.optim.Adam(q_net.parameters(), lr=lr, eps=1.5e-4)
+    buffer = ReplayBufferPlus(buffer_size, env.observation_space.shape, gamma, n_step, prioritized,
+                              seed=seed, obs_dtype=np.bool_)
+    logger = TrainingLogger(n_eval_episodes, eval_fn=lambda q, n: evaluate_minatar(q, n, game))
+    q_fn = torch_q_function(q_net)
+    obs, _ = env.reset(seed=seed)
+    ep_len, ep_ret = 0, 0.0
+    for step in range(1, n_steps + 1):
+        epsilon = linear_schedule(eps_start, eps_end, eps_decay_steps, step)
+        if rng.random() < epsilon:
+            action = int(rng.integers(env.action_space.n))
+        else:
+            action = int(np.argmax(q_fn(obs[None])[0]))
+        next_obs, reward, terminated, truncated, _ = env.step(action)
+        buffer.push(obs, action, reward, next_obs, terminated, truncated)
+        obs = next_obs
+        ep_len, ep_ret = ep_len + 1, ep_ret + reward
+        if terminated or truncated:
+            logger.episode_end(ep_len, False, ep_ret)
+            obs, _ = env.reset()
+            ep_len, ep_ret = 0, 0.0
+        if step >= learning_starts and step % train_freq == 0:
+            if prioritized:  # anneal the importance sampling exponent to 1
+                buffer.beta = linear_schedule(1.0, 0.4, n_steps, n_steps - step)
+            batch = buffer.sample(batch_size)
+            loss, td_errors = loss_fn(q_net, target_net, batch)
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(q_net.parameters(), 10)
+            optimizer.step()
+            buffer.update_priorities(batch["indices"], td_errors.detach().cpu().numpy())
+        if step % target_update == 0:
+            target_net.load_state_dict(q_net.state_dict())
+        if step % eval_every == 0:
+            logger.evaluate(step, q_net)
+            if checkpoint:
+                save_checkpoint(checkpoint, q_net, logger)
+    return q_net, logger
+
+
+def save_checkpoint(path, q_net, logger):
+    """Save a Q-network and its training logger in one file."""
+    torch.save({"state_dict": q_net.state_dict(), "evaluations": logger.evaluations,
+                "episode_lengths": logger.episode_lengths, "episode_returns": logger.episode_returns}, path)
+
+
+def load_checkpoint(path, q_net):
+    """Load the weights saved by save_checkpoint into q_net; returns a logger with the saved curves."""
+    data = torch.load(path, map_location=DEVICE, weights_only=False)
+    q_net.load_state_dict(data["state_dict"])
+    logger = TrainingLogger(verbose=False)
+    logger.evaluations = data["evaluations"]
+    logger.episode_lengths = data["episode_lengths"]
+    logger.episode_returns = data.get("episode_returns", [])
+    return logger
+
+
+def show_minatar_episode(q_net=None, game="Breakout", seed=0, max_frames=300, epsilon=0.01):
+    """Animation of one episode of a MinAtar game played by the greedy policy of q_net
+    (with epsilon = 0.01 of random actions), or by a uniformly random policy if q_net is None."""
+    env = make_minatar_env(game)
+    rng = np.random.default_rng(seed)
+    if q_net is None:
+        epsilon = 1.0
+        q_fn = None
+    else:
+        q_fn = torch_q_function(q_net)
+    obs, _ = env.reset(seed=seed)
+    n_ch = obs.shape[-1]
+    colors = np.vstack([[0, 0, 0], plt.get_cmap("tab10")(np.arange(n_ch))[:, :3]])
+    to_rgb = lambda o: colors[np.max(o * (np.arange(n_ch) + 1), axis=-1)]
+    frames, ret, done = [to_rgb(obs)], 0.0, False
+    while not done and len(frames) < max_frames:
+        a = int(rng.integers(env.action_space.n)) if rng.random() < epsilon else int(np.argmax(q_fn(obs[None])[0]))
+        obs, r, terminated, truncated, _ = env.step(a)
+        ret += r
+        frames.append(to_rgb(obs))
+        done = terminated or truncated
+    print(f"return {ret} in {len(frames) - 1} steps" + ("" if done else " (stopped)"))
+    return animate_frames(frames, interval=80)
+
+
+def plot_minatar_curves(loggers, title="", window=50):
+    """Compare MinAtar training runs. `loggers` is a dict {name: TrainingLogger}.
+    Left: evaluation return vs environment steps. Right: return of the training episodes
+    (moving average over `window` episodes) vs environment steps."""
+    fig, axes = plt.subplots(1, 2, figsize=(11, 3.8))
+    for name, log in loggers.items():
+        steps = [e["step"] for e in log.evaluations]
+        line, = axes[0].plot(steps, [e["mean_return"] for e in log.evaluations], "o-", ms=3, label=name)
+        ends = np.cumsum(log.episode_lengths)
+        if len(ends) >= window:
+            ma = np.convolve(log.episode_returns, np.ones(window) / window, mode="valid")
+            axes[1].plot(ends[window - 1:], ma, color=line.get_color())
+    axes[0].set_title("evaluation return")
+    axes[1].set_title("training episode return (moving average)")
+    axes[0].legend()
+    for ax in axes:
+        ax.set_xlabel("environment steps")
+    fig.suptitle(title)
+    plt.show()
+
+
+# --------------------------------------------------------------------------------------
+# Bonus D2: Octax (CHIP-8 games in JAX). Needs: pip install octax "rejax==0.1.2" "gymnax~=0.0.9"
+# --------------------------------------------------------------------------------------
+def octax_train_pqn(game="pong", total_timesteps=5_000_000, num_envs=128, num_steps=32, n_evaluations=20,
+                    seed=0, **config):
+    """Train PQN (Gallici et al., 2024) on an Octax game with the implementation of the Octax
+    authors (rejax). The whole training loop (environments + network) is compiled by JAX and runs
+    on the GPU if there is one.
+
+    Returns (algo, train_state, eval_steps, eval_returns): eval_returns[i] is the array of
+    returns of the evaluation episodes after eval_steps[i] environment steps."""
+    import jax
+    from octax.agents import PQNOctax
+    from octax.environments import create_environment
+    from octax.wrappers import OctaxGymnaxWrapper
+
+    class PQN(PQNOctax):
+        @classmethod
+        def create_agent(cls, config, env, env_params):  # rejax expects a dict {"agent": ...}
+            return {"agent": PQNOctax.create_agent.__func__(cls, config, env, env_params)}
+
+    env = OctaxGymnaxWrapper(create_environment(game)[0])
+    params = dict(learning_rate=2.5e-4, num_minibatches=32, num_epochs=2, max_grad_norm=10.0,
+                  eps_start=1.0, eps_end=0.01, exploration_fraction=0.1, td_lambda=0.65, gamma=0.99)
+    params.update(config)
+    algo = PQN.create(env=env, env_params=env.default_params, total_timesteps=total_timesteps,
+                      num_envs=num_envs, num_steps=num_steps,
+                      eval_freq=max(total_timesteps // n_evaluations, num_envs * num_steps), **params)
+    start = time.time()
+    train_state, (lengths, returns) = jax.jit(algo.train)(jax.random.PRNGKey(seed))
+    returns = np.asarray(jax.block_until_ready(returns))
+    print(f"training time: {time.time() - start:.0f} s (including compilation)")
+    eval_steps = np.linspace(0, total_timesteps, len(returns))
+    return algo, train_state, eval_steps, returns
+
+
+def octax_show_episode(algo, train_state, max_steps=1000, seed=0, every=2):
+    """Animation of one episode played by a trained Octax agent (last frame of each observation)."""
+    import jax
+
+    env, params = algo.env, algo.env_params
+    act = jax.jit(algo.make_act(train_state))
+    step = jax.jit(env.step)
+    key = jax.random.PRNGKey(seed)
+    obs, state = env.reset(key, params)
+    frames, ret = [], 0.0
+    for t in range(max_steps):
+        key, k1, k2 = jax.random.split(key, 3)
+        obs, state, reward, done, _ = step(k2, state, act(obs, k1), params)
+        ret += float(reward)
+        frame = np.asarray(obs[-1], dtype=float)
+        frames.append(frame.T if frame.shape[0] > frame.shape[1] else frame)
+        if bool(done):
+            break
+    print(f"return {ret} in {t + 1} steps")
+    return animate_frames([np.stack([f] * 3, axis=-1) for f in frames[::every]], interval=40)
