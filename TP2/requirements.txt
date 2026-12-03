@@ -1,0 +1,14 @@
+# Minimal requirements for TP2.1 (tabular Q-learning, Blackjack) and TP2.2 (FQI / DQN, MountainCar).
+# The bonus part of TP2.2 needs requirements-bonus.txt in addition.
+#
+# PyTorch: on Linux/Windows install the CPU-only build first (much smaller download), see INSTALL.md:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+gymnasium[classic-control,toy-text]>=1.0
+numpy
+matplotlib
+scikit-learn
+torch
+tqdm
+ipywidgets
+ipykernel
+jupyterlab

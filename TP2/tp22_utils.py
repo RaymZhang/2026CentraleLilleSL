@@ -6,6 +6,7 @@ before it is used; `help(function)` prints its documentation.
 """
 
 import time
+from pathlib import Path
 
 import gymnasium as gym
 import matplotlib.pyplot as plt
@@ -16,7 +17,7 @@ from IPython.display import HTML, display
 from matplotlib import animation
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-ACTION_NAMES = ["push left", "no push", "push right"]
+ACTION_NAMES = ["Push left", "No push", "Push right"]
 
 
 # --------------------------------------------------------------------------------------
@@ -99,30 +100,46 @@ def evaluate_policy(policy, n_episodes=10, seed=1000, env=None):
 # --------------------------------------------------------------------------------------
 # Visualisation
 # --------------------------------------------------------------------------------------
-def plot_value_function(q_fn, title="", n_grid=100, env=None):
+def plot_value_function(q_fn, title="", n_grid=150, env=None, trajectory=True, seed=0):
     """Plot V(s) = max_a Q(s, a) and the greedy action on a grid of (position, velocity).
 
-    `q_fn` maps an array of observations (n, 2) to an array of Q-values (n, 3)."""
+    `q_fn` maps an array of observations (n, 2) to an array of Q-values (n, 3).
+    The colors are clipped to the 2%-98% quantiles of V (so that the high values near the
+    flag do not hide the rest) and contour lines of V are drawn. If `trajectory` is True,
+    the path followed in the phase plane by the greedy policy of q_fn (one episode,
+    starting from the red dot) is drawn on both panels."""
     env = env or make_env()
     low, high = env.observation_space.low, env.observation_space.high
     pos = np.linspace(low[0], high[0], n_grid)
     vel = np.linspace(low[1], high[1], n_grid)
     P, Vv = np.meshgrid(pos, vel)
     q = q_fn(np.stack([P.ravel(), Vv.ravel()], axis=1)).reshape(n_grid, n_grid, -1)
+    v = q.max(-1)
+    vmin, vmax = np.percentile(v, [2, 98])
     extent = [low[0], high[0], low[1], high[1]]
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.8))
-    im = axes[0].imshow(q.max(-1), origin="lower", extent=extent, aspect="auto", cmap="viridis")
+    im = axes[0].imshow(v, origin="lower", extent=extent, aspect="auto", cmap="viridis", vmin=vmin, vmax=vmax)
+    if vmax > vmin:
+        axes[0].contour(P, Vv, v, levels=np.linspace(vmin, vmax, 12), colors="w", linewidths=0.5, alpha=0.6)
     fig.colorbar(im, ax=axes[0])
     axes[0].set_title(r"$V(s) = \max_a Q(s, a)$")
     cmap = plt.matplotlib.colors.ListedColormap(["#4c9be8", "#dddddd", "#f2b134"])
     axes[1].imshow(q.argmax(-1), origin="lower", extent=extent, aspect="auto", cmap=cmap, vmin=0, vmax=2)
     handles = [plt.matplotlib.patches.Patch(color=cmap(i), label=ACTION_NAMES[i]) for i in range(3)]
+    if trajectory:
+        obs, _, _, _ = run_episode(greedy_policy(q_fn), seed=seed)
+        for ax in axes:
+            ax.plot(obs[:, 0], obs[:, 1], "r-", lw=1.5)
+            ax.plot(obs[0, 0], obs[0, 1], "ro", ms=4)
+        handles.append(plt.matplotlib.lines.Line2D([], [], color="r", label="Greedy trajectory"))
     axes[1].legend(handles=handles, loc="upper left", fontsize=8)
-    axes[1].set_title("greedy action")
+    axes[1].set_title("Greedy action")
     for ax in axes:
         ax.axvline(0.5, color="r", ls="--", lw=1)
-        ax.set_xlabel("position")
-        ax.set_ylabel("velocity")
+        ax.set_xlim(low[0], high[0])
+        ax.set_ylim(low[1], high[1])
+        ax.set_xlabel("Position")
+        ax.set_ylabel("Velocity")
     fig.suptitle(title)
     plt.show()
 
@@ -157,16 +174,16 @@ def show_episode(policy, seed=0, animate=True, every=3, env=None):
     success = obs[-1, 0] >= 0.5
     fig, axes = plt.subplots(1, 3, figsize=(12, 3))
     axes[0].plot(obs[:, 0])
-    axes[0].axhline(0.5, color="r", ls="--", lw=1, label="flag")
-    axes[0].set_title("position")
+    axes[0].axhline(0.5, color="r", ls="--", lw=1, label="Flag")
+    axes[0].set_title("Position")
     axes[0].legend()
     axes[1].plot(obs[:, 1])
-    axes[1].set_title("velocity")
+    axes[1].set_title("Velocity")
     axes[2].plot(actions, ".", ms=3)
-    axes[2].set_yticks([0, 1, 2], ["left", "none", "right"])
-    axes[2].set_title("action")
+    axes[2].set_yticks([0, 1, 2], ["Left", "None", "Right"])
+    axes[2].set_title("Action")
     for ax in axes:
-        ax.set_xlabel("step")
+        ax.set_xlabel("Step")
     fig.suptitle(f"{n} steps, " + ("flag reached" if success else "flag NOT reached"))
     plt.show()
     if animate:
@@ -183,27 +200,80 @@ def animate_frames(frames, interval=60):
     return HTML(anim.to_jshtml())
 
 
-def plot_learning_curves(loggers, title="", window=10):
+def _band(evaluations, key, band):
+    """Mean of the evaluation episodes and a band: 95% confidence interval of the mean
+    (band="ci") or 25%-75% quantiles of the episodes (band="quartiles")."""
+    values = [np.asarray(e[key], dtype=float) for e in evaluations]
+    mean = np.array([v.mean() for v in values])
+    if band == "quartiles":
+        low = np.array([np.percentile(v, 25) for v in values])
+        high = np.array([np.percentile(v, 75) for v in values])
+    else:
+        half = np.array([1.96 * v.std() / np.sqrt(len(v)) for v in values])
+        low, high = mean - half, mean + half
+    return mean, low, high
+
+
+def _plot_evaluations(ax_return, ax_success, x, evaluations, band, label):
+    """Plot the evaluation returns and success rates with their uncertainty bands."""
+    mean, low, high = _band(evaluations, "returns", band)
+    line, = ax_return.plot(x, mean, "o-", ms=3, label=label)
+    ax_return.fill_between(x, low, high, color=line.get_color(), alpha=0.2)
+    if ax_success is not None:
+        succ = [{"s": np.asarray(e["returns"]) > -200} for e in evaluations]
+        mean, low, high = _band(succ, "s", "ci")
+        ax_success.plot(x, mean, "o-", ms=3, color=line.get_color())
+        ax_success.fill_between(x, np.clip(low, 0, 1), np.clip(high, 0, 1), color=line.get_color(), alpha=0.2)
+    return line
+
+
+def moving_average_ci(x, window):
+    """Moving average of x over `window` points and the half-width of a 95% confidence
+    interval of each window mean (1.96 * moving std / sqrt(window))."""
+    x = np.asarray(x, dtype=float)
+    if len(x) < window:
+        window = max(len(x), 1)
+    k = np.ones(window) / window
+    mean = np.convolve(x, k, mode="valid")
+    var = np.maximum(np.convolve(x ** 2, k, mode="valid") - mean ** 2, 0)
+    return mean, 1.96 * np.sqrt(var / window)
+
+
+def plot_moving_average(ax, x_values, values, window, **kwargs):
+    """Plot the moving average of `values` with a shaded 95% confidence interval.
+    x_values: x coordinate of each value (or None for 0, 1, 2, ...)."""
+    mean, half = moving_average_ci(values, window)
+    if x_values is None:
+        x = np.arange(len(values))[len(values) - len(mean):]
+    else:
+        x = np.asarray(x_values)[len(values) - len(mean):]
+    line, = ax.plot(x, mean, **kwargs)
+    ax.fill_between(x, mean - half, mean + half, color=line.get_color(), alpha=0.2)
+    return line
+
+
+def plot_learning_curves(loggers, title="", window=10, band="ci"):
     """Compare training runs. `loggers` is a dict {name: TrainingLogger}.
 
     Left: return of the evaluation episodes (greedy policy, ORIGINAL reward) vs environment steps.
     Middle: success rate of the evaluation episodes.
-    Right: length of the training episodes (moving average; 200 = time limit reached)."""
+    Right: length of the training episodes (moving average over `window` episodes, with a 95%
+    confidence interval; 200 = time limit reached).
+    Shaded areas: 95% confidence intervals of the means (band="ci"), or 25%-75% quantiles
+    of the evaluation returns (band="quartiles")."""
     fig, axes = plt.subplots(1, 3, figsize=(13, 3.5))
     for name, log in loggers.items():
         steps = [e["step"] for e in log.evaluations]
-        line, = axes[0].plot(steps, [e["mean_return"] for e in log.evaluations], label=name)
-        axes[1].plot(steps, [e["success_rate"] for e in log.evaluations], color=line.get_color())
-        ends = np.cumsum(log.episode_lengths)
-        if len(ends) >= window:
-            ma = np.convolve(log.episode_lengths, np.ones(window) / window, mode="valid")
-            axes[2].plot(ends[window - 1:], ma, color=line.get_color())
-    axes[0].set_title("evaluation return (original reward)")
-    axes[1].set_title("evaluation success rate")
-    axes[2].set_title("training episode length")
+        line = _plot_evaluations(axes[0], axes[1], steps, log.evaluations, band, name)
+        if len(log.episode_lengths) >= window:
+            plot_moving_average(axes[2], np.cumsum(log.episode_lengths), log.episode_lengths, window,
+                                color=line.get_color())
+    axes[0].set_title("Evaluation return (original reward)")
+    axes[1].set_title("Evaluation success rate")
+    axes[2].set_title("Training episode length (moving average)")
     axes[0].legend()
     for ax in axes:
-        ax.set_xlabel("environment steps")
+        ax.set_xlabel("Environment steps")
     fig.suptitle(title)
     plt.show()
 
@@ -241,16 +311,16 @@ def collect_random_transitions(n_transitions=50_000, episode_length=20, seed=0, 
     return {k: np.array(v[:n_transitions]) for k, v in data.items()}
 
 
-def plot_fqi_history(histories, title=""):
+def plot_fqi_history(histories, title="", band="ci"):
     """Compare runs of Fitted Q Iteration. `histories` is a dict {name: list of dicts with keys
-    "iteration", "mean_return", "success_rate"} (as returned by fitted_q_iteration)."""
+    "iteration" and "returns" (returns of the evaluation episodes)}, as returned by fitted_q_iteration.
+    Shaded areas: 95% confidence intervals (band="ci") or 25%-75% quantiles (band="quartiles")."""
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.5))
     for name, hist in histories.items():
         it = [h["iteration"] for h in hist]
-        axes[0].plot(it, [h["mean_return"] for h in hist], "o-", ms=3, label=name)
-        axes[1].plot(it, [h["success_rate"] for h in hist], "o-", ms=3)
-    axes[0].set_title("evaluation return (original reward)")
-    axes[1].set_title("evaluation success rate")
+        _plot_evaluations(axes[0], axes[1], it, hist, band, name)
+    axes[0].set_title("Evaluation return (original reward)")
+    axes[1].set_title("Evaluation success rate")
     axes[0].legend()
     for ax in axes:
         ax.set_xlabel("FQI iteration")
@@ -331,10 +401,10 @@ class TrainingLogger:
       (ret = return of the episode, by default -length, the original MountainCar return);
     - evaluate(step, q_net): evaluates the greedy policy of q_net on `n_eval_episodes`
       episodes of the ORIGINAL MountainCar (whatever reward is used for training)
-      and prints a summary line.
+      and prints a summary line (mean return +- half-width of a 95% confidence interval).
     Attributes: episode_lengths, episode_successes, evaluations (list of dicts)."""
 
-    def __init__(self, n_eval_episodes=5, eval_fn=None, verbose=True):
+    def __init__(self, n_eval_episodes=20, eval_fn=None, verbose=True):
         self.episode_lengths, self.episode_successes, self.evaluations = [], [], []
         self.episode_returns = []
         self.n_eval_episodes = n_eval_episodes
@@ -349,13 +419,15 @@ class TrainingLogger:
 
     def evaluate(self, step, q_net):
         res = self.eval_fn(q_net, self.n_eval_episodes)
-        res = {"step": step, "mean_return": res["mean_return"], "success_rate": res["success_rate"]}
+        res = {"step": step, "mean_return": res["mean_return"], "success_rate": res["success_rate"],
+               "returns": list(res["returns"])}
         self.evaluations.append(res)
         if self.verbose:
             n = len(self.episode_successes)
+            ci = 1.96 * np.std(res["returns"]) / np.sqrt(len(res["returns"]))
             print(f"step {step:7d} | {time.time() - self.start:5.0f} s | training episodes {n:4d} "
-                  f"(successes {sum(self.episode_successes):4d}) | eval return {res['mean_return']:7.1f}, "
-                  f"success {res['success_rate']:.0%}")
+                  f"(successes {sum(self.episode_successes):4d}) | eval return {res['mean_return']:7.1f} "
+                  f"+- {ci:4.1f}, success {res['success_rate']:.0%}")
         return res
 
 
@@ -532,8 +604,9 @@ def train_dqn_plus(env, make_q_net, loss_fn, n_steps=300_000, gamma=0.99, lr=2.5
     """DQN with options, for MinAtar (the same algorithm as the train_dqn you wrote in part B).
 
     - make_q_net(): returns a new Q-network;
-    - loss_fn(q_net, target_net, batch) -> (loss, td_errors): the loss to minimize,
-      batch being a dict from ReplayBufferPlus.sample (with "discounts" and "weights");
+    - loss_fn(q_net, target_net, batch) -> loss, or (loss, td_errors) (td_errors are needed
+      with prioritized replay), batch being a dict from ReplayBufferPlus.sample (it contains the
+      keys of ReplayBuffer.sample, plus "discounts" and "weights");
     - n_step, prioritized: options of the replay buffer (see ReplayBufferPlus).
     If `checkpoint` is a file name, the Q-network and the logger are saved there at each evaluation.
     Returns (q_net, logger)."""
@@ -569,12 +642,14 @@ def train_dqn_plus(env, make_q_net, loss_fn, n_steps=300_000, gamma=0.99, lr=2.5
             if prioritized:  # anneal the importance sampling exponent to 1
                 buffer.beta = linear_schedule(1.0, 0.4, n_steps, n_steps - step)
             batch = buffer.sample(batch_size)
-            loss, td_errors = loss_fn(q_net, target_net, batch)
+            out = loss_fn(q_net, target_net, batch)
+            loss, td_errors = out if isinstance(out, tuple) else (out, None)
             optimizer.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(q_net.parameters(), 10)
             optimizer.step()
-            buffer.update_priorities(batch["indices"], td_errors.detach().cpu().numpy())
+            if td_errors is not None:
+                buffer.update_priorities(batch["indices"], td_errors.detach().cpu().numpy())
         if step % target_update == 0:
             target_net.load_state_dict(q_net.state_dict())
         if step % eval_every == 0:
@@ -626,23 +701,26 @@ def show_minatar_episode(q_net=None, game="Breakout", seed=0, max_frames=300, ep
     return animate_frames(frames, interval=80)
 
 
-def plot_minatar_curves(loggers, title="", window=50):
+def plot_minatar_curves(loggers, title="", window=50, band="ci"):
     """Compare MinAtar training runs. `loggers` is a dict {name: TrainingLogger}.
-    Left: evaluation return vs environment steps. Right: return of the training episodes
+    Left: evaluation return vs environment steps, with a 95% confidence interval (band="ci")
+    or the 25%-75% quantiles (band="quartiles"). Right: return of the training episodes
     (moving average over `window` episodes) vs environment steps."""
     fig, axes = plt.subplots(1, 2, figsize=(11, 3.8))
     for name, log in loggers.items():
         steps = [e["step"] for e in log.evaluations]
-        line, = axes[0].plot(steps, [e["mean_return"] for e in log.evaluations], "o-", ms=3, label=name)
-        ends = np.cumsum(log.episode_lengths)
-        if len(ends) >= window:
-            ma = np.convolve(log.episode_returns, np.ones(window) / window, mode="valid")
-            axes[1].plot(ends[window - 1:], ma, color=line.get_color())
-    axes[0].set_title("evaluation return")
-    axes[1].set_title("training episode return (moving average)")
+        if all("returns" in e for e in log.evaluations):
+            line = _plot_evaluations(axes[0], None, steps, log.evaluations, band, name)
+        else:  # old checkpoints: only the means were saved
+            line, = axes[0].plot(steps, [e["mean_return"] for e in log.evaluations], "o-", ms=3, label=name)
+        if len(log.episode_returns) >= window:
+            plot_moving_average(axes[1], np.cumsum(log.episode_lengths), log.episode_returns, window,
+                                color=line.get_color())
+    axes[0].set_title("Evaluation return")
+    axes[1].set_title("Training episode return (moving average)")
     axes[0].legend()
     for ax in axes:
-        ax.set_xlabel("environment steps")
+        ax.set_xlabel("Environment steps")
     fig.suptitle(title)
     plt.show()
 
@@ -650,15 +728,9 @@ def plot_minatar_curves(loggers, title="", window=50):
 # --------------------------------------------------------------------------------------
 # Bonus D2: Octax (CHIP-8 games in JAX). Needs: pip install octax "rejax==0.1.2" "gymnax~=0.0.9"
 # --------------------------------------------------------------------------------------
-def octax_train_pqn(game="pong", total_timesteps=5_000_000, num_envs=128, num_steps=32, n_evaluations=20,
-                    seed=0, **config):
-    """Train PQN (Gallici et al., 2024) on an Octax game with the implementation of the Octax
-    authors (rejax). The whole training loop (environments + network) is compiled by JAX and runs
-    on the GPU if there is one.
-
-    Returns (algo, train_state, eval_steps, eval_returns): eval_returns[i] is the array of
-    returns of the evaluation episodes after eval_steps[i] environment steps."""
-    import jax
+def _octax_make_algo(game="pong", total_timesteps=5_000_000, num_envs=128, num_steps=32, n_evaluations=20,
+                     **config):
+    """PQN algorithm object (rejax) for an Octax game, with the hyperparameters of the TP."""
     from octax.agents import PQNOctax
     from octax.environments import create_environment
     from octax.wrappers import OctaxGymnaxWrapper
@@ -672,9 +744,47 @@ def octax_train_pqn(game="pong", total_timesteps=5_000_000, num_envs=128, num_st
     params = dict(learning_rate=2.5e-4, num_minibatches=32, num_epochs=2, max_grad_norm=10.0,
                   eps_start=1.0, eps_end=0.01, exploration_fraction=0.1, td_lambda=0.65, gamma=0.99)
     params.update(config)
-    algo = PQN.create(env=env, env_params=env.default_params, total_timesteps=total_timesteps,
+    return PQN.create(env=env, env_params=env.default_params, total_timesteps=total_timesteps,
                       num_envs=num_envs, num_steps=num_steps,
                       eval_freq=max(total_timesteps // n_evaluations, num_envs * num_steps), **params)
+
+
+def octax_save(path, train_state, eval_steps, eval_returns):
+    """Save the network of a trained Octax agent (`path`.msgpack) and its learning curve (`path`.npz)."""
+    from flax import serialization
+
+    with open(f"{path}.msgpack", "wb") as f:
+        f.write(serialization.to_bytes(train_state.agent_ts.params))
+    np.savez(f"{path}.npz", eval_steps=np.asarray(eval_steps), eval_returns=np.asarray(eval_returns))
+
+
+def octax_load_pretrained(path, game="pong", **config):
+    """Load an agent saved by octax_save. Returns (algo, train_state, eval_steps, eval_returns),
+    like octax_train_pqn, so that octax_show_episode(algo, train_state) can play with it.
+    Works on CPU (playing one episode is cheap; only training needs a GPU)."""
+    import jax
+    from flax import serialization
+
+    algo = _octax_make_algo(game, **config)
+    train_state = algo.init_state(jax.random.PRNGKey(0))
+    with open(f"{path}.msgpack", "rb") as f:
+        params = serialization.from_bytes(train_state.agent_ts.params, f.read())
+    train_state = train_state.replace(agent_ts=train_state.agent_ts.replace(params=params))
+    curve = np.load(f"{path}.npz")
+    return algo, train_state, curve["eval_steps"], curve["eval_returns"]
+
+
+def octax_train_pqn(game="pong", total_timesteps=5_000_000, num_envs=128, num_steps=32, n_evaluations=20,
+                    seed=0, **config):
+    """Train PQN (Gallici et al., 2024) on an Octax game with the implementation of the Octax
+    authors (rejax). The whole training loop (environments + network) is compiled by JAX and runs
+    on the GPU if there is one.
+
+    Returns (algo, train_state, eval_steps, eval_returns): eval_returns[i] is the array of
+    returns of the evaluation episodes after eval_steps[i] environment steps."""
+    import jax
+
+    algo = _octax_make_algo(game, total_timesteps, num_envs, num_steps, n_evaluations, **config)
     start = time.time()
     train_state, (lengths, returns) = jax.jit(algo.train)(jax.random.PRNGKey(seed))
     returns = np.asarray(jax.block_until_ready(returns))
@@ -703,3 +813,86 @@ def octax_show_episode(algo, train_state, max_steps=1000, seed=0, every=2):
             break
     print(f"return {ret} in {t + 1} steps")
     return animate_frames([np.stack([f] * 3, axis=-1) for f in frames[::every]], interval=40)
+
+
+# --------------------------------------------------------------------------------------
+# Bonus D2: two-player Pong (a trained agent against a copy of itself, or against a human)
+# --------------------------------------------------------------------------------------
+PONG_2P_ROM = str(Path(__file__).resolve().parent / "roms" / "pong_2players.ch8")
+# Keys of the CHIP-8 keypad. The agent was trained on the left paddle with actions
+# 0 = key 1 (up), 1 = key 4 (down), 2 = no-op; the right paddle uses C (up) and D (down).
+_LEFT_KEYS, _RIGHT_KEYS = (1, 4), (12, 13)
+# Screen layout of Pong (x in 0..63, y in 0..31): paddles in columns 2 (left) and 63 (right),
+# score digits in rows 0..4, columns 20..23 (left player) and 41..44 (right player).
+_SCORE_ROWS, _LEFT_DIGIT, _RIGHT_DIGIT = slice(0, 5), slice(20, 24), slice(41, 45)
+
+
+def mirror_pong_observation(obs):
+    """What the right player would see if it were the left one. `obs` has the axes
+    (frame, y, x), like the observations of the trained agent. The frames are mirrored
+    left-right with a shift (x -> 65 - x), so that the right paddle (column 63) lands in
+    column 2 like the left paddle; then the two score digits are copied back unmirrored and
+    swapped, so that the digits stay readable and each player sees its own score on the left."""
+    import jax.numpy as jnp
+
+    width = obs.shape[2]
+    x = 65 - jnp.arange(width)
+    mirrored = jnp.where((x < width)[None, None, :], obs[:, :, jnp.clip(x, 0, width - 1)], 0)
+    # erase the mirrored digits (they land in columns 65 - x: 21..24 and 42..45), not the whole rows
+    mirrored = mirrored.at[:, _SCORE_ROWS, 20:26].set(0).at[:, _SCORE_ROWS, 41:47].set(0)
+    mirrored = mirrored.at[:, _SCORE_ROWS, _LEFT_DIGIT].set(obs[:, _SCORE_ROWS, _RIGHT_DIGIT])
+    mirrored = mirrored.at[:, _SCORE_ROWS, _RIGHT_DIGIT].set(obs[:, _SCORE_ROWS, _LEFT_DIGIT])
+    return mirrored.astype(obs.dtype)
+
+
+def make_pong_2players():
+    """The two-player Pong ROM as an OctaxEnv (same settings as Octax's one-player Pong).
+    Returns (env, step) where step(state, left_action, right_action) presses one key per player
+    (action 0 = up, 1 = down, 2 = nothing) and returns (state, obs, reward, done); obs has the
+    axes (frame, y, x) like the observations of the trained agent, and the reward is from the
+    left player's point of view."""
+    import jax
+    import jax.numpy as jnp
+    from octax.env import OctaxEnv
+    from octax.environments import pong
+
+    env = OctaxEnv(rom_path=PONG_2P_ROM, score_fn=pong.score_fn, terminated_fn=pong.terminated_fn,
+                   action_set=pong.action_set, disable_delay=getattr(pong, "disable_delay", True),
+                   startup_instructions=getattr(pong, "startup_instructions", 0))
+    left_keys, right_keys = jnp.array(_LEFT_KEYS), jnp.array(_RIGHT_KEYS)
+
+    @jax.jit
+    def step(state, left_action, right_action):
+        keypad = jnp.zeros(16, dtype=jnp.bool_)
+        keypad = jnp.where(left_action < 2, keypad.at[left_keys[jnp.minimum(left_action, 1)]].set(True), keypad)
+        keypad = jnp.where(right_action < 2, keypad.at[right_keys[jnp.minimum(right_action, 1)]].set(True), keypad)
+        state, obs, reward, terminated, truncated, _ = env.step(state.replace(keypad=keypad), env.num_actions - 1)
+        state = state.replace(keypad=jnp.zeros(16, dtype=jnp.bool_))
+        return state, obs.transpose(0, 2, 1), reward, terminated | truncated
+
+    return env, step
+
+
+def octax_self_play(algo, train_state, max_steps=2000, seed=0, every=2):
+    """A game of two-player Pong between the trained agent (left paddle) and a copy of itself
+    (right paddle, playing on the mirrored screen). Returns an HTML animation; prints the score."""
+    import jax
+
+    env, step = make_pong_2players()
+    act = jax.jit(algo.make_act(train_state))
+    key = jax.random.PRNGKey(seed)
+    state, obs, _ = env.reset(key)
+    obs = obs.transpose(0, 2, 1)
+    frames, total = [], 0.0
+    for t in range(max_steps):
+        key, k1, k2 = jax.random.split(key, 3)
+        a_left, a_right = act(obs, k1), act(mirror_pong_observation(obs), k2)
+        state, obs, reward, done = step(state, a_left, a_right)
+        total += float(reward)
+        if t % every == 0:
+            frames.append(np.stack([np.asarray(obs[-1], dtype=float)] * 3, axis=-1))
+        if bool(done):
+            break
+    v = int(state.V[14])
+    print(f"score left {v // 10} - right {v % 10} after {t + 1} steps")
+    return animate_frames(frames, interval=40)

@@ -129,7 +129,7 @@ def plot_value_and_policy(Q, title="", qstar=None):
         _, p = _grid(policy, usable)
         ax = axes[usable, 0]
         im = ax.imshow(v, cmap="RdYlGn", vmin=-1, vmax=1, aspect="auto")
-        ax.set_title(("usable ace" if usable else "no usable ace") + r": $\max_a Q(s,a)$")
+        ax.set_title(("Usable ace" if usable else "No usable ace") + r": $\max_a Q(s,a)$")
         fig.colorbar(im, ax=ax)
         ax = axes[usable, 1]
         ax.imshow(p, cmap=ListedColormap(["#4c9be8", "#f2b134"]), vmin=0, vmax=1, aspect="auto")
@@ -142,14 +142,39 @@ def plot_value_and_policy(Q, title="", qstar=None):
             bad = (p != opt) & (np.abs(gap) > 1e-12)
             ii, jj = np.nonzero(bad)
             ax.scatter(jj, ii, marker="x", s=200, c="red", linewidths=2)
-        ax.set_title(("usable ace" if usable else "no usable ace") + ": greedy policy (S = stand, H = hit)")
+        ax.set_title(("Usable ace" if usable else "No usable ace") + ": greedy policy (S = stand, H = hit)")
         for ax in axes[usable]:
             ax.set_xticks(range(10), DEALER_LABELS)
             ax.set_yticks(range(len(rows)), rows)
-            ax.set_xlabel("dealer's visible card")
-            ax.set_ylabel("player's sum")
+            ax.set_xlabel("Dealer's visible card")
+            ax.set_ylabel("Player's sum")
     fig.suptitle(title)
     plt.show()
+
+
+def moving_average_ci(x, window):
+    """Moving average of x over `window` points and the half-width of a 95% confidence
+    interval of each window mean (1.96 * moving std / sqrt(window))."""
+    x = np.asarray(x, dtype=float)
+    if len(x) < window:
+        window = max(len(x), 1)
+    k = np.ones(window) / window
+    mean = np.convolve(x, k, mode="valid")
+    var = np.maximum(np.convolve(x ** 2, k, mode="valid") - mean ** 2, 0)
+    return mean, 1.96 * np.sqrt(var / window)
+
+
+def plot_moving_average(ax, x_values, values, window, **kwargs):
+    """Plot the moving average of `values` with a shaded 95% confidence interval.
+    x_values: x coordinate of each value (or None for 0, 1, 2, ...)."""
+    mean, half = moving_average_ci(values, window)
+    if x_values is None:
+        x = np.arange(len(values))[len(values) - len(mean):]
+    else:
+        x = np.asarray(x_values)[len(values) - len(mean):]
+    line, = ax.plot(x, mean, **kwargs)
+    ax.fill_between(x, mean - half, mean + half, color=line.get_color(), alpha=0.2)
+    return line
 
 
 def moving_average(x, window):
@@ -166,29 +191,30 @@ def plot_training(episode_returns, training_error, history=None, qstar=None, win
     - training_error  : list of the TD errors of all updates,
     - history         : optional list of (episode, compare_to_optimal(...) dict) pairs,
     - qstar           : optional, to draw the optimal expected reward v0.
-    Curves are smoothed with a moving average over `window` points."""
+    Curves are smoothed with a moving average over `window` points, with a shaded 95%
+    confidence interval of each window mean."""
     n = 3 if history else 2
     fig, axes = plt.subplots(1, n, figsize=(4.5 * n, 3.5))
-    axes[0].plot(moving_average(episode_returns, window), label="Q-learning (with exploration)")
+    plot_moving_average(axes[0], None, episode_returns, window, label="Q-learning (with exploration)")
     if qstar is not None:
-        axes[0].axhline(qstar["v0"], color="k", ls="--", label=r"optimal policy $\pi^\star$")
+        axes[0].axhline(qstar["v0"], color="k", ls="--", label=r"Optimal policy $\pi^\star$")
         axes[0].legend()
-    axes[0].set_title("episode return (moving average)")
-    axes[0].set_xlabel("episode")
-    axes[1].plot(moving_average(np.abs(training_error), window))
-    axes[1].set_title("absolute TD error (moving average)")
-    axes[1].set_xlabel("update")
+    axes[0].set_title("Episode return (moving average)")
+    axes[0].set_xlabel("Episode")
+    plot_moving_average(axes[1], None, np.abs(training_error), window)
+    axes[1].set_title("Absolute TD error (moving average)")
+    axes[1].set_xlabel("Update")
     if history:
         eps = [h[0] for h in history]
         ax = axes[2]
-        ax.plot(eps, [h[1]["mean_abs_error"] for h in history], "b-", label=r"mean $|Q - Q^\star|$")
-        ax.set_xlabel("episode")
-        ax.set_ylabel(r"mean $|Q - Q^\star|$", color="b")
+        ax.plot(eps, [h[1]["mean_abs_error"] for h in history], "b-", label=r"Mean $|Q - Q^\star|$")
+        ax.set_xlabel("Episode")
+        ax.set_ylabel(r"Mean $|Q - Q^\star|$", color="b")
         ax2 = ax.twinx()
         ax2.plot(eps, [h[1]["n_mistakes"] for h in history], "r-")
-        ax2.set_ylabel("states with a non-optimal action", color="r")
+        ax2.set_ylabel("States with a non-optimal action", color="r")
         ax2.spines["right"].set_visible(True)
-        ax.set_title(r"distance to $Q^\star$")
+        ax.set_title(r"Distance to $Q^\star$")
     for ax in axes:
         ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 3))
     plt.show()
