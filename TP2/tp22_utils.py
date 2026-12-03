@@ -927,3 +927,100 @@ def octax_self_play(algo, train_state, max_steps=2000, seed=0, every=2):
     v = int(state.V[14])
     print(f"score left {v // 10} - right {v % 10} after {t + 1} steps")
     return animate_frames(frames, interval=40)
+
+
+# --------------------------------------------------------------------------------------
+# Bonus D2: comparing two Pong strategies
+# --------------------------------------------------------------------------------------
+def pong_follow_policy(obs, key=None):
+    """Scripted strategy: move the paddle towards the height of the ball. Like every Pong
+    strategy here, it plays the left paddle and takes an observation (frame, y, x)."""
+    import jax.numpy as jnp
+
+    frame = obs.max(axis=0)  # union of the 4 frames (the paddle flickers)
+    ys = jnp.arange(frame.shape[0])
+    paddle, ball = frame[:, 0:5].any(axis=1), frame[5:, 5:59].any(axis=1)
+    paddle_y = (ys * paddle).sum() / jnp.maximum(paddle.sum(), 1)
+    ball_y = (ys[5:] * ball).sum() / jnp.maximum(ball.sum(), 1)
+    action = jnp.where(ball_y < paddle_y - 1, 0, jnp.where(ball_y > paddle_y + 1, 1, 2))
+    return jnp.where(ball.any(), action, 2)
+
+
+def pong_random_policy(obs, key):
+    """Uniformly random actions."""
+    import jax
+
+    return jax.random.randint(key, (), 0, 3)
+
+
+def pong_policy(spec):
+    """A Pong strategy from its description: "follow" (pong_follow_policy), "random", or the
+    path (without extension) of an agent saved by octax_save. Returns a function
+    policy(obs, key) -> action (0 = up, 1 = down, 2 = nothing) for the left paddle, where obs has
+    the axes (frame, y, x); the right paddle is played by giving it mirror_pong_observation(obs).
+    Any function with this signature (written with jax.numpy) can be benchmarked."""
+    if spec == "follow":
+        return pong_follow_policy
+    if spec == "random":
+        return pong_random_policy
+    algo, train_state, _, _ = octax_load_pretrained(spec, "pong")
+    return algo.make_act(train_state)
+
+
+def pong_match(left, right, n_games=32, max_steps=4000, seed=0):
+    """Play n_games games of two-player Pong in parallel (jax.vmap) between the strategies
+    `left` and `right` (functions of pong_policy; `right` sees the mirrored screen).
+    Returns an array (n_games, 2) of final scores (left, right); a game still running after
+    max_steps steps is stopped with its current score."""
+    import jax
+
+    env, step = make_pong_2players()
+    keys = jax.random.split(jax.random.PRNGKey(seed), n_games + 1)
+    key, states, obs = keys[0], *jax.vmap(env.reset)(keys[1:])[:2]
+    obs = obs.transpose(0, 1, 3, 2)  # (game, frame, y, x)
+
+    @jax.jit
+    def play(states, obs, key):
+        key, k1, k2 = jax.random.split(key, 3)
+        a_left = jax.vmap(left)(obs, jax.random.split(k1, n_games))
+        a_right = jax.vmap(lambda o, k: right(mirror_pong_observation(o), k))(obs, jax.random.split(k2, n_games))
+        states, obs, _, done = jax.vmap(step)(states, a_left, a_right)
+        return states, obs, done, key
+
+    finished = np.zeros(n_games, dtype=bool)
+    scores = np.zeros((n_games, 2), dtype=int)
+    for t in range(max_steps):
+        states, obs, done, key = play(states, obs, key)
+        v = np.asarray(states.V[:, 14])
+        live = ~finished
+        scores[live] = np.stack([v // 10, v % 10], axis=1)[live]
+        finished |= np.asarray(done)
+        if finished.all():
+            break
+    if not finished.all():
+        print(f"{(~finished).sum()} games stopped after {max_steps} steps (current score kept)")
+    return scores
+
+
+def pong_benchmark(a, b, n_games=64, max_steps=4000, seed=0, names=("A", "B")):
+    """Compare two Pong strategies a and b (see pong_policy). Each plays half of the games on
+    each side, since the two sides of the screen are not exactly symmetric. Prints and returns
+    the win rate of a and the mean point difference (a minus b), with 95% confidence intervals."""
+    half = n_games // 2
+    s1 = pong_match(a, b, half, max_steps, seed)  # a on the left
+    s2 = pong_match(b, a, half, max_steps, seed + 1)[:, ::-1]  # a on the right
+    scores = np.concatenate([s1, s2])  # columns: (a, b)
+    win = np.sign(scores[:, 0] - scores[:, 1])  # 1 win, 0 draw, -1 loss of a
+    diff = scores[:, 0] - scores[:, 1]
+    n = len(scores)
+    rate = (win > 0).mean() + 0.5 * (win == 0).mean()  # draws count one half
+    ci = lambda x: 1.96 * x.std(ddof=1) / np.sqrt(n)
+    out = {"win_rate": rate, "win_rate_ci": ci((win + 1) / 2), "point_diff": diff.mean(),
+           "point_diff_ci": ci(diff), "scores": scores}
+    a_name, b_name = names
+    print(f"{n} games, {a_name} vs {b_name}: {a_name} wins {(win > 0).sum()}, {b_name} wins {(win < 0).sum()}, "
+          f"draws {(win == 0).sum()}")
+    print(f"  win rate of {a_name}: {rate:.2f} +- {out['win_rate_ci']:.2f}  "
+          f"(as left: {(s1[:, 0] > s1[:, 1]).mean():.2f}, as right: {(s2[:, 0] > s2[:, 1]).mean():.2f})")
+    print(f"  mean point difference {a_name} - {b_name}: {diff.mean():+.2f} +- {out['point_diff_ci']:.2f}")
+    return out
