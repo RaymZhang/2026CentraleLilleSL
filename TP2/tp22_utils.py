@@ -807,7 +807,7 @@ def octax_show_episode(algo, train_state, max_steps=1000, seed=0, every=2):
         key, k1, k2 = jax.random.split(key, 3)
         obs, state, reward, done, _ = step(k2, state, act(obs, k1), params)
         ret += float(reward)
-        frame = np.asarray(obs[-1], dtype=float)
+        frame = display_frame(obs)  # no flicker, see display_frame
         frames.append(frame.T if frame.shape[0] > frame.shape[1] else frame)
         if bool(done):
             break
@@ -827,12 +827,34 @@ _LEFT_KEYS, _RIGHT_KEYS = (1, 4), (12, 13)
 _SCORE_ROWS, _LEFT_DIGIT, _RIGHT_DIGIT = slice(0, 5), slice(20, 24), slice(41, 45)
 
 
+def display_frame(obs):
+    """Image to show for one Pong observation (frame, y, x), without flicker.
+
+    CHIP-8 games draw by XOR: to move a sprite they erase it (draw it again) then draw it at its
+    new place, so a single frame often catches the paddles or the ball erased, and showing the
+    last frame only makes them flash; the union of the frames shows the ball twice. Instead, each
+    region of the screen (left paddle, right paddle, playing field) is taken from the most recent
+    of the 4 frames of the step in which something is drawn there; the score digits, which do not
+    move, are the union of the frames. It only changes the display, not what the agent sees."""
+    obs = np.asarray(obs, dtype=float)
+    image = np.zeros(obs.shape[1:])
+    regions = [(slice(None), slice(0, 5)), (slice(None), slice(59, 64)), (slice(5, None), slice(5, 59))]
+    for rows, cols in regions:
+        part = obs[:, rows, cols]
+        drawn = np.nonzero(part.reshape(len(part), -1).any(axis=1))[0]
+        if len(drawn):
+            image[rows, cols] = part[drawn[-1]]
+    image[0:5, 5:59] = obs[:, 0:5, 5:59].max(axis=0)  # score digits (and the ball when it is at the top)
+    return image
+
+
 def mirror_pong_observation(obs):
     """What the right player would see if it were the left one. `obs` has the axes
     (frame, y, x), like the observations of the trained agent. The frames are mirrored
     left-right with a shift (x -> 65 - x), so that the right paddle (column 63) lands in
     column 2 like the left paddle; then the two score digits are copied back unmirrored and
-    swapped, so that the digits stay readable and each player sees its own score on the left."""
+    swapped, so that the digits stay readable and each player sees its own score on the left.
+    Finally the flicker of its paddle is corrected (see the comment in the code)."""
     import jax.numpy as jnp
 
     width = obs.shape[2]
@@ -842,6 +864,15 @@ def mirror_pong_observation(obs):
     mirrored = mirrored.at[:, _SCORE_ROWS, 20:26].set(0).at[:, _SCORE_ROWS, 41:47].set(0)
     mirrored = mirrored.at[:, _SCORE_ROWS, _LEFT_DIGIT].set(obs[:, _SCORE_ROWS, _RIGHT_DIGIT])
     mirrored = mirrored.at[:, _SCORE_ROWS, _RIGHT_DIGIT].set(obs[:, _SCORE_ROWS, _LEFT_DIGIT])
+    # The game redraws the right paddle at another moment than the left one (XOR drawing): it is
+    # drawn in ~52% of the frames, against ~73% for the left paddle the agent was trained with.
+    # Without correction the copy sees its own paddle less often than in training and plays much
+    # worse (it lost 10 games out of 10 against the original). So in the frames where its paddle
+    # is erased, we show it at its last drawn position (then each side wins about half of the games).
+    band = mirrored[:, :, 0:5]
+    for f in range(1, band.shape[0]):
+        band = band.at[f].set(jnp.where(band[f].any(), band[f], band[f - 1]))
+    mirrored = mirrored.at[:, :, 0:5].set(band)
     return mirrored.astype(obs.dtype)
 
 
@@ -890,7 +921,7 @@ def octax_self_play(algo, train_state, max_steps=2000, seed=0, every=2):
         state, obs, reward, done = step(state, a_left, a_right)
         total += float(reward)
         if t % every == 0:
-            frames.append(np.stack([np.asarray(obs[-1], dtype=float)] * 3, axis=-1))
+            frames.append(np.stack([display_frame(obs)] * 3, axis=-1))
         if bool(done):
             break
     v = int(state.V[14])
