@@ -144,6 +144,71 @@ def plot_value_function(q_fn, title="", n_grid=150, env=None, trajectory=True, s
     plt.show()
 
 
+def value_grid(q_fn, n_grid=100, env=None):
+    """V(s) = max_a Q(s, a) and the greedy action on a grid of (position, velocity).
+    Returns a dict with "V" and "action", two arrays (n_grid, n_grid) indexed by
+    [velocity, position]. Used to record the value function during training
+    (see animate_value_functions)."""
+    env = env or make_env()
+    low, high = env.observation_space.low, env.observation_space.high
+    P, Vv = np.meshgrid(np.linspace(low[0], high[0], n_grid), np.linspace(low[1], high[1], n_grid))
+    q = np.asarray(q_fn(np.stack([P.ravel(), Vv.ravel()], axis=1))).reshape(n_grid, n_grid, -1)
+    return {"V": q.max(-1), "action": q.argmax(-1)}
+
+
+def animate_value_functions(snapshots, title="", interval=300, env=None, dpi=72):
+    """Animation of the value function along training.
+
+    `snapshots` is a list of (iteration, value_grid(q_fn)). Each frame shows V(s) = max_a Q(s, a)
+    with its contour lines and the greedy action, like plot_value_function. The colour scale of V
+    is recomputed at each frame (2%-98% quantiles of that frame): the values grow in magnitude
+    along the iterations, and a fixed scale would hide the early frames."""
+    env = env or make_env()
+    low, high = env.observation_space.low, env.observation_space.high
+    extent = [low[0], high[0], low[1], high[1]]
+    n_grid = snapshots[0][1]["V"].shape[0]
+    P, Vv = np.meshgrid(np.linspace(low[0], high[0], n_grid), np.linspace(low[1], high[1], n_grid))
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.8))
+    im = axes[0].imshow(snapshots[0][1]["V"], origin="lower", extent=extent, aspect="auto", cmap="viridis")
+    fig.colorbar(im, ax=axes[0])
+    axes[0].set_title(r"$V(s) = \max_a Q(s, a)$")
+    cmap = plt.matplotlib.colors.ListedColormap(["#4c9be8", "#dddddd", "#f2b134"])
+    im_a = axes[1].imshow(snapshots[0][1]["action"], origin="lower", extent=extent, aspect="auto", cmap=cmap,
+                          vmin=0, vmax=2)
+    handles = [plt.matplotlib.patches.Patch(color=cmap(i), label=ACTION_NAMES[i]) for i in range(3)]
+    axes[1].legend(handles=handles, loc="upper left", fontsize=8)
+    axes[1].set_title("Greedy action")
+    for ax in axes:
+        ax.axvline(0.5, color="r", ls="--", lw=1)
+        ax.set_xlabel("Position")
+        ax.set_ylabel("Velocity")
+    suptitle = fig.suptitle("")
+    contours = []
+
+    def draw(i):
+        iteration, grid = snapshots[i]
+        v = grid["V"]
+        vmin, vmax = np.percentile(v, [2, 98])
+        if vmax <= vmin:  # flat value function (first iterations): any non-empty scale
+            vmin, vmax = v.min() - 0.5, v.max() + 0.5
+        im.set_data(v)
+        im.set_clim(vmin, vmax)
+        im_a.set_data(grid["action"])
+        while contours:
+            contours.pop().remove()
+        if v.max() > v.min():
+            contours.append(axes[0].contour(P, Vv, v, levels=np.linspace(vmin, vmax, 12), colors="w",
+                                            linewidths=0.5, alpha=0.6))
+        suptitle.set_text(f"{title}, iteration {iteration}" if title else f"Iteration {iteration}")
+        return [im, im_a]
+
+    anim = animation.FuncAnimation(fig, draw, frames=len(snapshots), interval=interval)
+    plt.close(fig)
+    # the frames are embedded in the notebook: keep them light (JPEG, low resolution)
+    with plt.rc_context({"savefig.dpi": dpi, "animation.frame_format": "jpeg"}):
+        return HTML(anim.to_jshtml())
+
+
 def run_episode(policy, seed=0, env=None, render=False):
     """Play one episode with `policy`; returns (observations, actions, rewards, frames)."""
     env = env or make_env(render_mode="rgb_array" if render else None)
